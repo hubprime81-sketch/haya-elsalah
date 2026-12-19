@@ -5578,7 +5578,7 @@ function sidewalkTexture() {
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     return t;
 }
-function skyTexture(top, bottom) {
+function skyTexture(top, bottom, stars) {
     return canvasTex(512, 512, (g, w, h) => {
         const grad = g.createLinearGradient(0, 0, 0, h);
         grad.addColorStop(0, top);
@@ -5586,6 +5586,17 @@ function skyTexture(top, bottom) {
         grad.addColorStop(1, bottom);
         g.fillStyle = grad;
         g.fillRect(0, 0, w, h);
+        // stars come out on the late levels, above the dusk glow
+        if (stars) {
+            for (let i = 0; i < 110; i++) {
+                const sy = Math.random() * h * 0.5;
+                const a = 0.2 + Math.random() * 0.65;
+                g.fillStyle = "rgba(255,255,240," + a.toFixed(2) + ")";
+                g.beginPath();
+                g.arc(Math.random() * w, sy, Math.random() < 0.15 ? 1.9 : 1, 0, Math.PI * 2);
+                g.fill();
+            }
+        }
         // low sun glow
         const sun = g.createRadialGradient(w * 0.5, h * 0.62, 4, w * 0.5, h * 0.62, 190);
         sun.addColorStop(0, "rgba(255,236,190,0.95)");
@@ -6915,6 +6926,20 @@ function buildMosque() {
     dome.position.set(0, 14.1, -6);
     dome.castShadow = true;
     g.add(dome);
+    // a warm noor hanging over the dome, so the mosque reads as the goal from
+    // the far end of the street
+    const noorTex = canvasTex(128, 128, (c2, w, h) => {
+        const grd = c2.createRadialGradient(w / 2, h / 2, 4, w / 2, h / 2, w / 2);
+        grd.addColorStop(0, "rgba(255,242,196,.85)");
+        grd.addColorStop(0.45, "rgba(255,214,130,.34)");
+        grd.addColorStop(1, "rgba(255,196,100,0)");
+        c2.fillStyle = grd;
+        c2.fillRect(0, 0, w, h);
+    });
+    const noor = new THREE.Sprite(new THREE.SpriteMaterial({ map: noorTex, transparent: true, depthWrite: false, opacity: 0.55, blending: THREE.AdditiveBlending }));
+    noor.scale.set(26, 18, 1);
+    noor.position.set(0, 22, -6);
+    g.add(noor);
     cyl(g, 0.05, 0.05, 2.4, gold, 0, 21.4, -6, 8);
     for (let i = 0; i < 3; i++) {
         const s = new THREE.Mesh(new THREE.SphereGeometry(0.3 - i * 0.07, 12, 10), gold);
@@ -7465,6 +7490,15 @@ class Game {
         // must shed shadows and resolution within the first seconds.
         if (this.degradeStep >= 3 || elapsed > 4)
             return;
+        // a lightweight probe for measuring frame rate and draw calls on a device
+        this.fpsFrames = (this.fpsFrames || 0) + 1;
+        this.fpsTime = (this.fpsTime || 0) + elapsed;
+        if (this.fpsTime >= 0.5) {
+            window.__hayaFps = Math.round(this.fpsFrames / this.fpsTime);
+            window.__hayaDraw = { calls: this.renderer.info.render.calls, tris: this.renderer.info.render.triangles };
+            this.fpsFrames = 0;
+            this.fpsTime = 0;
+        }
         this.frameCount += 1;
         if (this.frameCount <= 8)
             return; // shader compile and first dressing
@@ -7678,11 +7712,11 @@ class Game {
         this.level = level;
         let sky = this.skyCache.get(level.id);
         if (!sky) {
-            sky = skyTexture(level.skyTop, level.skyBottom);
+            sky = skyTexture(level.skyTop, level.skyBottom, level.id >= 8);
             this.skyCache.set(level.id, sky);
         }
         this.scene.background = sky;
-        this.scene.fog = new THREE.Fog(level.fog, 40, 135);
+        this.scene.fog = new THREE.Fog(level.fog, 42, 140);
         this.sun.color.set(level.sun);
         this.sun.intensity = level.sunIntensity;
         const dusk = level.id >= 8;
@@ -8066,21 +8100,26 @@ class Game {
                 seg.group.position.z -= SEG_COUNT * SEG_LEN;
                 this.dressSegment(seg);
             }
+            // anything the fog has already swallowed is not worth drawing
+            seg.group.visible = seg.group.position.z > -124;
         }
         for (const lamp of this.lamps) {
             lamp.position.z += d;
             if (lamp.position.z > 16)
                 lamp.position.z -= 144;
+            lamp.visible = lamp.position.z > -124;
         }
         for (const s of this.strings) {
             s.position.z += d;
             if (s.position.z > 14)
                 s.position.z -= 132;
+            s.visible = s.visible && s.position.z > -124;
         }
         for (const sc of this.scenes) {
             sc.scene.group.position.z += d;
             if (sc.scene.group.position.z > 16)
                 sc.scene.group.position.z -= 133;
+            sc.scene.group.visible = sc.scene.group.position.z > -124;
         }
         for (const w of this.walkers) {
             w.rig.group.position.z += d + w.speed * 0.016;
