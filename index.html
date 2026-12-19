@@ -5179,6 +5179,10 @@ const SIGNS = {
 };
 
 /* ===== audio.ts ===== */
+/* The adhan recording is deliberately not bundled: set window.HAYA_ADHAN to a
+   data: URI or an audio URL and the arrival plays it; with nothing set the
+   gentle synthesized chime stands in. Nothing is downloaded or guessed. */
+let ADHAN_SRC = null;
 // Synthesized Web Audio: coins, jumps, hits, street honks and an arrival chime.
 class GameAudio {
     constructor() {
@@ -5272,6 +5276,38 @@ class GameAudio {
     shieldBreak() { [1046, 784, 587].forEach((f, i) => this.tone(f, 0.25, "triangle", 0.15, undefined, i * 0.05)); }
     click() { this.tone(880, 0.07, "triangle", 0.1); }
     lose() { [392, 330, 262].forEach((f, i) => this.tone(f, 0.45, "triangle", 0.16, undefined, i * 0.16)); }
+    /** Plays the adhan if one is supplied, otherwise the gentle chime. */
+    adhan() {
+        const src = (typeof window !== "undefined" && window.HAYA_ADHAN) || ADHAN_SRC;
+        if (!src || !this.ctx) {
+            this.arrival();
+            return;
+        }
+        try {
+            const buf = this.adhanBuffer;
+            if (buf) {
+                const s2 = this.ctx.createBufferSource();
+                s2.buffer = buf;
+                const g2 = this.ctx.createGain();
+                g2.gain.value = 0.9;
+                s2.connect(g2).connect(this.master);
+                s2.start();
+                return;
+            }
+            fetch(src).then((r) => r.arrayBuffer()).then((ab) => this.ctx.decodeAudioData(ab, (b2) => {
+                this.adhanBuffer = b2;
+                const s3 = this.ctx.createBufferSource();
+                s3.buffer = b2;
+                const g3 = this.ctx.createGain();
+                g3.gain.value = 0.9;
+                s3.connect(g3).connect(this.master);
+                s3.start();
+            }, () => this.arrival())).catch(() => this.arrival());
+        }
+        catch (e) {
+            this.arrival();
+        }
+    }
     /** Gentle arrival chime (no recorded adhan is bundled). */
     arrival() {
         const notes = [523.25, 659.25, 783.99, 659.25, 783.99, 1046.5, 783.99, 1046.5];
@@ -8380,7 +8416,7 @@ class Game {
                     this.exitRide();
                     this.endTimer = 1.4;
                     this.hasanat += 100;
-                    this.audio.arrival();
+                    this.audio.adhan();
                     this.burst(new THREE.Vector3(this.playerX, 2.2, -2), "#f0c458", 30);
                     this.burst(new THREE.Vector3(this.playerX, 2.6, -4), "#2fd8b0", 24);
                 }
