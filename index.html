@@ -6187,7 +6187,7 @@ function buildPlayer(c) {
         legL: lL.hip, legR: lR.hip, shinL: lL.shin, shinR: lR.shin,
         footL: lL.foot, footR: lR.foot, robe: robePivot,
     };
-    return batchRig(rig);
+    return skinRig(rig);
 }
 const PED_SHIRTS = ["#3c4656", "#5c4a3a", "#2e4a42", "#6b3a30", "#43484f", "#77685a", "#33415e", "#59455e", "#7a7264", "#274156"];
 const PED_GALABEYA = ["#6e6252", "#46536b", "#7d7466", "#3f5548", "#8a7c66", "#5d4a3c"];
@@ -7475,6 +7475,301 @@ function unmergeContainer(root, keep) {
         for (const o of keep)
             if (o && !o.parent)
                 root.add(o);
+}
+/* ---------- character atlas + skinned batching ----------
+   A character is ~40 meshes: every garment piece is its own material and every
+   joint its own transform, so one pedestrian costs ~21 draw calls. Here the
+   whole character is welded into a single skinned mesh instead: the geometry is
+   baked in bind pose with one bone per joint, every material is packed into one
+   texture atlas (the same pixels, side by side), each part's colour becomes a
+   vertex colour and each part's roughness/metalness travels as a vertex
+   attribute. Nothing about the look changes - same vertices, same textures,
+   same shading inputs - but a character is one draw call instead of twenty-one. */
+const CHARS = { w: 4096, h: 2048, pad: 4, canvas: null, ctx: null, x: 0, y: 0, rowH: 0, rects: new Map(), white: null, tex: null, mats: new Map() };
+function charCanvas() {
+    if (!CHARS.canvas) {
+        CHARS.canvas = document.createElement("canvas");
+        CHARS.canvas.width = CHARS.w;
+        CHARS.canvas.height = CHARS.h;
+        CHARS.ctx = CHARS.canvas.getContext("2d");
+        CHARS.ctx.fillStyle = "#ffffff";
+        CHARS.ctx.fillRect(0, 0, 8, 8);
+        CHARS.white = { u: 4 / CHARS.w, v: 1 - 4 / CHARS.h };
+        CHARS.x = 8;
+        CHARS.y = 0;
+        CHARS.rowH = 8;
+    }
+    return CHARS.canvas;
+}
+/** Copies a texture into the atlas, replicating its edges so mips never bleed. */
+function blitTile(ctx, img, x, y, w, h, pad) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x - pad, y - pad, w + pad * 2, h + pad * 2);
+    ctx.clip();
+    ctx.drawImage(img, x, y, w, h);
+    if (img.width > 1 && img.height > 1) {
+        ctx.drawImage(img, 0, 0, 1, img.height, x - pad, y, pad, h);
+        ctx.drawImage(img, img.width - 1, 0, 1, img.height, x + w, y, pad, h);
+        ctx.drawImage(img, 0, 0, img.width, 1, x, y - pad, w, pad);
+        ctx.drawImage(img, 0, img.height - 1, img.width, 1, x, y + h, w, pad);
+        ctx.drawImage(img, 0, 0, 1, 1, x - pad, y - pad, pad, pad);
+        ctx.drawImage(img, img.width - 1, 0, 1, 1, x + w, y - pad, pad, pad);
+        ctx.drawImage(img, 0, img.height - 1, 1, 1, x - pad, y + h, pad, pad);
+        ctx.drawImage(img, img.width - 1, img.height - 1, 1, 1, x + w, y + h, pad, pad);
+    }
+    ctx.restore();
+}
+function charRect(map) {
+    const cached = CHARS.rects.get(map.uuid);
+    if (cached)
+        return cached;
+    const img = map.image;
+    if (!img || !img.width || !img.height)
+        return null;
+    charCanvas();
+    const pad = CHARS.pad, w = img.width, h = img.height;
+    if (CHARS.x + w + pad > CHARS.w) {
+        CHARS.x = 0;
+        CHARS.y += CHARS.rowH + pad;
+        CHARS.rowH = 0;
+    }
+    if (CHARS.y + h + pad > CHARS.h)
+        return null; // atlas full: this part keeps its own material
+    const x = CHARS.x, y = CHARS.y;
+    CHARS.x += w + pad;
+    CHARS.rowH = Math.max(CHARS.rowH, h);
+    blitTile(CHARS.ctx, img, x, y, w, h, pad);
+    // exact tile bounds: the tile is drawn 1:1, so texel centres land where they
+    // did in the standalone texture and filtering matches it sample for sample
+    const rect = { u0: x / CHARS.w, v0: 1 - (y + h) / CHARS.h, su: w / CHARS.w, sv: h / CHARS.h };
+    CHARS.rects.set(map.uuid, rect);
+    if (CHARS.tex)
+        CHARS.tex.needsUpdate = true;
+    return rect;
+}
+const SOLID_TILES = new Map();
+/** A flat colour gets its own little tile, so no vertex-colour conversion is involved. */
+function charSolidTile(hex) {
+    const cached = SOLID_TILES.get(hex);
+    if (cached)
+        return cached;
+    charCanvas();
+    const size = 4, pad = CHARS.pad;
+    if (CHARS.x + size + pad > CHARS.w) {
+        CHARS.x = 0;
+        CHARS.y += CHARS.rowH + pad;
+        CHARS.rowH = 0;
+    }
+    const x = CHARS.x, y = CHARS.y;
+    CHARS.x += size + pad;
+    CHARS.rowH = Math.max(CHARS.rowH, size);
+    CHARS.ctx.fillStyle = "#" + hex.toString(16).padStart(6, "0");
+    CHARS.ctx.fillRect(x, y, size, size);
+    const tile = { u: (x + size / 2) / CHARS.w, v: 1 - (y + size / 2) / CHARS.h };
+    SOLID_TILES.set(hex, tile);
+    if (CHARS.tex)
+        CHARS.tex.needsUpdate = true;
+    return tile;
+}
+function charMaterial(side) {
+    const key = String(side);
+    const cached = CHARS.mats.get(key);
+    if (cached)
+        return cached;
+    if (!CHARS.tex) {
+        CHARS.tex = new THREE.CanvasTexture(charCanvas());
+        CHARS.tex.colorSpace = THREE.SRGBColorSpace;
+        CHARS.tex.anisotropy = 4;
+        CHARS.tex.needsUpdate = true;
+    }
+    const m = new THREE.MeshStandardMaterial({ map: CHARS.tex, roughness: 1, metalness: 1, side });
+    m.onBeforeCompile = (shader) => {
+        shader.vertexShader = "attribute vec2 aRM;\nvarying vec2 vRM;\n" + shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\n\tvRM = aRM;");
+        shader.fragmentShader = "varying vec2 vRM;\n" + shader.fragmentShader.replace("#include <metalnessmap_fragment>", "#include <metalnessmap_fragment>\n\troughnessFactor = clamp( vRM.x, 0.03, 1.0 );\n\tmetalnessFactor = clamp( vRM.y, 0.0, 1.0 );");
+    };
+    m.customProgramCacheKey = () => "char-atlas-" + side;
+    CHARS.mats.set(key, m);
+    return m;
+}
+function buildSkinnedPart(parts, ginv, joints) {
+    let vTotal = 0, iTotal = 0;
+    const list = [];
+    for (const p of parts) {
+        const g = p.o.geometry;
+        const pos = g.attributes.position;
+        if (!pos || !pos.count)
+            continue;
+        const tri = g.index ? g.index.count : pos.count;
+        list.push({ p, g, n: pos.count, tri });
+        vTotal += pos.count;
+        iTotal += tri;
+    }
+    if (!list.length)
+        return null;
+    const position = new Float32Array(vTotal * 3);
+    const normal = new Float32Array(vTotal * 3);
+    const uv = new Float32Array(vTotal * 2);
+    const color = new Float32Array(vTotal * 3);
+    const rm = new Float32Array(vTotal * 2);
+    const skinIndex = new Uint16Array(vTotal * 4);
+    const skinWeight = new Float32Array(vTotal * 4);
+    const index = vTotal > 65535 ? new Uint32Array(iTotal) : new Uint16Array(iTotal);
+    const m4 = new THREE.Matrix4();
+    const nm = new THREE.Matrix3();
+    const v = new THREE.Vector3();
+    let vo = 0, io = 0;
+    for (const { p, g, n, tri } of list) {
+        const mat = p.o.material;
+        m4.multiplyMatrices(ginv, p.o.matrixWorld);
+        nm.getNormalMatrix(m4);
+        const pa = g.attributes.position, na = g.attributes.normal, ua = g.attributes.uv;
+        const cr = mat.color ? [mat.color.r, mat.color.g, mat.color.b] : [1, 1, 1];
+        const rough = mat.roughness === undefined ? 0.9 : mat.roughness;
+        const metal = mat.metalness === undefined ? 0 : mat.metalness;
+        for (let i = 0; i < n; i++) {
+            const b3 = (vo + i) * 3;
+            v.fromBufferAttribute(pa, i).applyMatrix4(m4);
+            position[b3] = v.x;
+            position[b3 + 1] = v.y;
+            position[b3 + 2] = v.z;
+            if (na) {
+                v.fromBufferAttribute(na, i).applyMatrix3(nm).normalize();
+                normal[b3] = v.x;
+                normal[b3 + 1] = v.y;
+                normal[b3 + 2] = v.z;
+            }
+            else {
+                normal[b3 + 1] = 1;
+            }
+            let uu = p.solid ? p.solid.u : CHARS.white.u, vv = p.solid ? p.solid.v : CHARS.white.v;
+            if (p.rect) {
+                const rawU = ua ? ua.getX(i) : 0, rawV = ua ? ua.getY(i) : 0;
+                // the source texture repeats, so wrap into the tile the same way
+                uu = p.rect.u0 + (rawU - Math.floor(rawU)) * p.rect.su;
+                vv = p.rect.v0 + (rawV - Math.floor(rawV)) * p.rect.sv;
+            }
+            uv[(vo + i) * 2] = uu;
+            uv[(vo + i) * 2 + 1] = vv;
+            color[b3] = cr[0];
+            color[b3 + 1] = cr[1];
+            color[b3 + 2] = cr[2];
+            rm[(vo + i) * 2] = rough;
+            rm[(vo + i) * 2 + 1] = metal;
+            skinIndex[(vo + i) * 4] = p.j;
+            skinWeight[(vo + i) * 4] = 1;
+        }
+        const idx = g.index;
+        if (idx)
+            for (let i = 0; i < idx.count; i++)
+                index[io + i] = idx.getX(i) + vo;
+        else
+            for (let i = 0; i < n; i++)
+                index[io + i] = i + vo;
+        vo += n;
+        io += tri;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(position, 3));
+    geo.setAttribute("normal", new THREE.BufferAttribute(normal, 3));
+    geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    geo.setAttribute("color", new THREE.BufferAttribute(color, 3));
+    geo.setAttribute("aRM", new THREE.BufferAttribute(rm, 2));
+    geo.setAttribute("skinIndex", new THREE.BufferAttribute(skinIndex, 4));
+    geo.setAttribute("skinWeight", new THREE.BufferAttribute(skinWeight, 4));
+    geo.setIndex(new THREE.BufferAttribute(index, 1));
+    geo.computeBoundingSphere();
+    return geo;
+}
+/**
+ * Replaces a character's meshes with skinned meshes driven by the joints that
+ * already animate them. The bones keep their world matrices, so the mesh is
+ * rendered with an identity matrix and the skin does the placing.
+ */
+function skinRig(rig) {
+    if (!rig || !rig.group || rig.group.userData.rigSkinned)
+        return rig;
+    const group = rig.group;
+    group.updateMatrixWorld(true);
+    const ginv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+    const joints = [group];
+    for (const k in rig) {
+        const v = rig[k];
+        if (v && v.isObject3D && joints.indexOf(v) < 0)
+            joints.push(v);
+    }
+    const jointOf = new Map();
+    joints.forEach((j, i) => jointOf.set(j, i));
+    const buckets = new Map();
+    const sources = [];
+    group.traverse((o) => {
+        if (!o.isMesh || o.isSkinnedMesh || o.isSprite || !o.geometry || !o.geometry.attributes.position)
+            return;
+        if (!o.material || Array.isArray(o.material) || o.material.transparent)
+            return;
+        if (o.material.side === THREE.DoubleSide)
+            return; // a thin two-sided sheet: keep it on the hierarchy so it never z-fights
+        const mat = o.material;
+        const rect = mat.map ? charRect(mat.map) : null;
+        if (mat.map && !rect)
+            return; // atlas full: leave this part as it was
+        let j = 0;
+        for (let p = o.parent; p; p = p.parent) {
+            const idx = jointOf.get(p);
+            if (idx !== undefined) {
+                j = idx;
+                break;
+            }
+        }
+        const side = mat.side === THREE.DoubleSide ? THREE.DoubleSide : THREE.FrontSide;
+        const key = side + "|" + (o.castShadow ? 1 : 0) + (o.receiveShadow ? 1 : 0);
+        let b = buckets.get(key);
+        if (!b) {
+            b = { side, cast: o.castShadow, receive: o.receiveShadow, parts: [] };
+            buckets.set(key, b);
+        }
+        b.parts.push({ o, j, rect, solid: rect ? null : charSolidTile(mat.color ? mat.color.getHex() : 0xffffff) });
+        sources.push(o);
+    });
+    if (!sources.length)
+        return rig;
+    const inverses = joints.map((j) => new THREE.Matrix4().multiplyMatrices(ginv, j.matrixWorld).invert());
+    const skeleton = new THREE.Skeleton(joints, inverses);
+    const made = [];
+    for (const b of buckets.values()) {
+        const geo = buildSkinnedPart(b.parts, ginv, joints);
+        if (!geo)
+            continue;
+        const mesh = new THREE.SkinnedMesh(geo, charMaterial(b.side));
+        mesh.castShadow = b.cast;
+        mesh.receiveShadow = b.receive;
+        mesh.frustumCulled = true;
+        mesh.skeleton = skeleton;
+        mesh.bindMatrix.identity();
+        mesh.bindMatrixInverse.identity();
+        // the bones carry the character's world transform, so the mesh itself
+        // must not apply it a second time - in the main pass or the shadow pass.
+        // Its bounds therefore live in world space too, and follow the rig.
+        const local = geo.boundingSphere;
+        const radius = (local ? local.radius : 1.4) + 0.2;
+        mesh.updateMatrixWorld = function () {
+            this.matrixWorld.identity();
+            this.bindMatrixInverse.identity();
+            const bs = this.geometry.boundingSphere;
+            if (bs && this.parent) {
+                bs.center.setFromMatrixPosition(this.parent.matrixWorld);
+                bs.radius = radius;
+            }
+        };
+        group.add(mesh);
+        made.push(mesh);
+    }
+    for (const o of sources)
+        if (o.parent)
+            o.parent.remove(o);
+    group.userData.rigSkinned = true;
+    group.userData.skinnedMeshes = made;
+    return rig;
 }
 /**
  * A character is ~44 little meshes hanging off a dozen joints. Every joint is
