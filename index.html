@@ -6181,12 +6181,13 @@ function buildPlayer(c) {
         return { hip, shin, foot };
     };
     const aL = mkArm(-1), aR = mkArm(1), lL = mkLeg(-1), lR = mkLeg(1);
-    return {
+    const rig = {
         group, body, head,
         armL: aL.shoulder, armR: aR.shoulder, foreL: aL.fore, foreR: aR.fore,
         legL: lL.hip, legR: lR.hip, shinL: lL.shin, shinR: lR.shin,
         footL: lL.foot, footR: lR.foot, robe: robePivot,
     };
+    return batchRig(rig);
 }
 const PED_SHIRTS = ["#3c4656", "#5c4a3a", "#2e4a42", "#6b3a30", "#43484f", "#77685a", "#33415e", "#59455e", "#7a7264", "#274156"];
 const PED_GALABEYA = ["#6e6252", "#46536b", "#7d7466", "#3f5548", "#8a7c66", "#5d4a3c"];
@@ -7180,6 +7181,7 @@ function buildStreetScene(kind) {
     const g = new THREE.Group();
     const actors = [];
     const add = (rig, role, x, z, ry = 0) => {
+        rig.group.userData.noMerge = true;
         rig.group.position.set(x, 0, z);
         rig.group.rotation.y = ry;
         g.add(rig.group);
@@ -7289,6 +7291,7 @@ function buildStreetScene(kind) {
 /** Glowing "ride here" marker that floats over a taxi you can drive. */
 function buildRideMarker(label) {
     const g = new THREE.Group();
+    g.userData.noMerge = true; // it bobs and turns on its own
     const sign = new THREE.Mesh(new THREE.PlaneGeometry(1.7, 0.46), new THREE.MeshBasicMaterial({ map: signTexture(label), side: THREE.DoubleSide, transparent: true }));
     sign.position.y = 2.55;
     g.add(sign);
@@ -7302,6 +7305,199 @@ function buildRideMarker(label) {
     ring.position.y = 0.04;
     g.add(ring);
     return g;
+}
+
+/* ---------- static batching ----------
+   The street was built as ~2,500 separate meshes and each one costs a draw
+   call, which is what makes a phone crawl. Everything welded here is bolted
+   to its container - a building block, a lamp post, a lantern string, a
+   pavement scene, the mosque - and each of those moves as a whole, so the
+   geometry can be baked into one mesh per material with the same vertices in
+   the same place. Nothing that animates is touched (rigs, obstacles, pickups,
+   the player), so the street looks and plays exactly as before, it just costs
+   a fraction of the draw calls. */
+function matSig(m) {
+    if (!m)
+        return "-";
+    const tex = (t) => t ? [t.uuid, t.repeat.x, t.repeat.y, t.offset.x, t.offset.y, t.center.x, t.center.y, t.rotation, t.wrapS, t.wrapT, t.flipY, t.colorSpace].join(",") : "-";
+    return [m.type, m.color ? m.color.getHexString() : "-", m.roughness, m.metalness, m.opacity,
+        m.emissive ? m.emissive.getHexString() : "-", m.emissiveIntensity,
+        m.transparent ? 1 : 0, m.side, m.depthWrite ? 1 : 0, m.depthTest ? 1 : 0,
+        m.alphaTest, m.vertexColors ? 1 : 0, m.flatShading ? 1 : 0, m.toneMapped ? 1 : 0,
+        m.blending, m.fog === false ? 0 : 1, m.premultipliedAlpha ? 1 : 0,
+        m.polygonOffset ? m.polygonOffsetFactor + "/" + m.polygonOffsetUnits : 0,
+        tex(m.map), tex(m.emissiveMap), m.normalMap ? m.normalMap.uuid : "-",
+        m.roughnessMap ? m.roughnessMap.uuid : "-", m.metalnessMap ? m.metalnessMap.uuid : "-",
+        m.aoMap ? m.aoMap.uuid : "-", m.alphaMap ? m.alphaMap.uuid : "-",
+        m.envMap ? m.envMap.uuid : "-"].join("|");
+}
+function batchable(o) {
+    if (!o.isMesh || o.isSkinnedMesh || o.isInstancedMesh || o.isSprite)
+        return false;
+    if (!o.material || Array.isArray(o.material))
+        return false;
+    if (o.material.transparent || o.material.alphaTest > 0)
+        return false; // keeps its own sorting and cut-out
+    if (!o.visible || !o.geometry || !o.geometry.attributes.position)
+        return false;
+    const morph = o.geometry.morphAttributes;
+    if (morph && Object.keys(morph).length)
+        return false;
+    return true;
+}
+/** Bakes a list of meshes into one indexed geometry, in root-local space. */
+function weldGeometries(items, inv) {
+    const parts = [];
+    let vTotal = 0, iTotal = 0;
+    for (const o of items) {
+        const g = o.geometry;
+        const p = g.attributes.position;
+        if (!p || p.count === 0)
+            continue;
+        const tri = g.index ? g.index.count : p.count;
+        if (tri === 0)
+            continue;
+        parts.push({ g, o, n: p.count, tri });
+        vTotal += p.count;
+        iTotal += tri;
+    }
+    if (parts.length < 2)
+        return null;
+    const pos = new Float32Array(vTotal * 3);
+    const nor = new Float32Array(vTotal * 3);
+    const uv = new Float32Array(vTotal * 2);
+    const index = vTotal > 65535 ? new Uint32Array(iTotal) : new Uint16Array(iTotal);
+    const m4 = new THREE.Matrix4();
+    const nm = new THREE.Matrix3();
+    const v = new THREE.Vector3();
+    let vo = 0, io = 0;
+    for (const { g, o, n, tri } of parts) {
+        m4.multiplyMatrices(inv, o.matrixWorld);
+        nm.getNormalMatrix(m4);
+        const p = g.attributes.position, nn = g.attributes.normal, uvs = g.attributes.uv;
+        for (let i = 0; i < n; i++) {
+            const b = (vo + i) * 3;
+            v.fromBufferAttribute(p, i).applyMatrix4(m4);
+            pos[b] = v.x;
+            pos[b + 1] = v.y;
+            pos[b + 2] = v.z;
+            if (nn) {
+                v.fromBufferAttribute(nn, i).applyMatrix3(nm).normalize();
+                nor[b] = v.x;
+                nor[b + 1] = v.y;
+                nor[b + 2] = v.z;
+            }
+            else {
+                nor[b + 1] = 1;
+            }
+            if (uvs) {
+                uv[(vo + i) * 2] = uvs.getX(i);
+                uv[(vo + i) * 2 + 1] = uvs.getY(i);
+            }
+        }
+        const idx = g.index;
+        if (idx)
+            for (let i = 0; i < idx.count; i++)
+                index[io + i] = idx.getX(i) + vo;
+        else
+            for (let i = 0; i < n; i++)
+                index[io + i] = i + vo;
+        vo += n;
+        io += tri;
+    }
+    const out = new THREE.BufferGeometry();
+    out.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    out.setAttribute("normal", new THREE.BufferAttribute(nor, 3));
+    out.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    out.setIndex(new THREE.BufferAttribute(index, 1));
+    out.computeBoundingSphere();
+    out.computeBoundingBox();
+    return out;
+}
+/**
+ * Collapses every mergeable mesh under `root` into one mesh per material.
+ * The container must be static: it may be moved, hidden or rotated as a whole,
+ * but its own children must not animate independently.
+ */
+function mergeContainer(root) {
+    if (!root || root.userData.mergedMeshes)
+        return 0;
+    root.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+    const buckets = new Map();
+    root.traverse((o) => {
+        if (!batchable(o))
+            return;
+        for (let p = o; p && p !== root; p = p.parent)
+            if (p.userData.noMerge)
+                return;
+        const key = matSig(o.material) + "|" + (o.castShadow ? 1 : 0) + (o.receiveShadow ? 1 : 0) + "|" + o.renderOrder;
+        let b = buckets.get(key);
+        if (!b) {
+            b = { mat: o.material, cast: o.castShadow, receive: o.receiveShadow, order: o.renderOrder, items: [] };
+            buckets.set(key, b);
+        }
+        b.items.push(o);
+    });
+    const made = [];
+    for (const b of buckets.values()) {
+        if (b.items.length < 2)
+            continue;
+        const geo = weldGeometries(b.items, inv);
+        if (!geo)
+            continue;
+        const mesh = new THREE.Mesh(geo, b.mat);
+        mesh.castShadow = b.cast;
+        mesh.receiveShadow = b.receive;
+        mesh.renderOrder = b.order;
+        mesh.matrixAutoUpdate = false;
+        mesh.userData.batched = true;
+        root.add(mesh);
+        made.push(mesh);
+        for (const o of b.items)
+            if (o.parent)
+                o.parent.remove(o);
+    }
+    root.userData.mergedMeshes = made;
+    return made.length;
+}
+/** Puts a container back the way it was built, for the next re-dress. */
+function unmergeContainer(root, keep) {
+    const made = root.userData.mergedMeshes;
+    if (!made)
+        return;
+    for (const m of made) {
+        root.remove(m);
+        m.geometry.dispose();
+    }
+    root.userData.mergedMeshes = null;
+    if (keep)
+        for (const o of keep)
+            if (o && !o.parent)
+                root.add(o);
+}
+/**
+ * A character is ~44 little meshes hanging off a dozen joints. Every joint is
+ * animated, but nothing inside a joint ever moves on its own, so each joint's
+ * geometry can be welded into one mesh per material: the same pixels, a third
+ * of the draw calls.
+ */
+function batchRig(rig) {
+    if (!rig || !rig.group || rig.group.userData.rigBatched)
+        return rig;
+    const joints = [];
+    for (const k in rig) {
+        const v = rig[k];
+        if (v && v.isObject3D && v !== rig.group)
+            joints.push(v);
+    }
+    for (const j of joints)
+        j.userData.noMerge = true;
+    for (const j of joints)
+        mergeContainer(j);
+    mergeContainer(rig.group);
+    rig.group.userData.rigBatched = true;
+    return rig;
 }
 
 /* ===== engine.ts ===== */
@@ -7473,6 +7669,14 @@ class Game {
             this.scenes.push({ scene, side });
             this.scene.add(scene.group);
         }
+        // weld the static street: same pixels, a fraction of the draw calls
+        for (const lamp of this.lamps)
+            mergeContainer(lamp);
+        for (const s of this.strings)
+            mergeContainer(s);
+        for (const sc of this.scenes)
+            mergeContainer(sc.scene.group);
+        mergeContainer(this.mosque);
         this.shieldMesh = new THREE.Mesh(new THREE.SphereGeometry(1.05, 20, 14), new THREE.MeshStandardMaterial({ color: "#2fd8b0", transparent: true, opacity: 0.22, roughness: 0.15, metalness: 0.2, depthWrite: false, emissive: "#0e7a5e", emissiveIntensity: 0.7 }));
         this.shieldMesh.visible = false;
         this.scene.add(this.shieldMesh);
@@ -7648,6 +7852,8 @@ class Game {
     }
     dressSegment(seg) {
         const { side } = seg;
+        // put back what the last batching pass welded away, then re-dress
+        unmergeContainer(seg.group, [seg.block, seg.facade, seg.sign, seg.awning]);
         const h = rand(12.5, 20);
         seg.block.scale.y = h / 16;
         seg.block.position.y = h / 2;
@@ -7724,6 +7930,7 @@ class Game {
             crates.rotation.y = rand(0, 3);
             seg.prop.add(crates);
         }
+        mergeContainer(seg.group);
     }
     addWalker(z) {
         const rig = buildPedestrian();
@@ -8060,6 +8267,12 @@ class Game {
             else
                 ob = { group: buildBarrier(), kind: "jump", extra: 0, width: 0.95, resolved: false, phase: 0 };
         }
+        // an obstacle moves as one piece, so weld it now: a taxi is ~20
+        // meshes, and a dozen of them on screen is a dozen draw calls instead
+        // of two hundred. Rigs and dogs animate inside themselves, and the
+        // traffic light switches its bulbs, so those are left alone.
+        if (!ob.rig && !ob.dog && ob.kind !== "light")
+            mergeContainer(ob.group);
         ob.group.position.set(x, 0, z);
         this.scene.add(ob.group);
         this.obstacles.push(ob);
@@ -8079,6 +8292,7 @@ class Game {
         group.add(driver.group);
         const marker = buildRideMarker(`اركب ${RIDE_LABELS[k]}`);
         group.add(marker);
+        mergeContainer(group);
         group.position.set(LANES[lane ?? Math.floor(rand(0, 3))] ?? 0, 0, -(atDistance - this.travelled));
         this.scene.add(group);
         this.rideStops.push({ group, marker, kind: k, taken: false });
@@ -8094,6 +8308,7 @@ class Game {
         for (let i = 0; i < n; i++) {
             const y = arc ? 0.85 + Math.sin((i / (n - 1)) * Math.PI) * 1.15 : 0.9;
             const group = buildDhikrToken(tokenKind);
+            mergeContainer(group);
             group.position.set(x, y, z - i * 1.7);
             this.scene.add(group);
             this.pickups.push({ group, kind: "dhikrToken", token: tokenKind, baseY: y, taken: false });
